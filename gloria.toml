@@ -1,0 +1,10 @@
+# GloriaSetup manifest for Galaxy. `pack.ps1` builds the setup into dist\.
+id = "Galaxy"
+name = "Galaxy"
+version = "0.1.0"
+main_exe = "galaxy.exe"
+icon = "Galaxy.ico"
+accent = "#22c8e0"
+description = "Blazing fast find & replace across a folder"
+# Adds "Galaxy" to the right-click menu of folders, folder backgrounds and drives.
+context_menu = "Galaxy"
