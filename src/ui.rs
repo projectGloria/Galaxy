@@ -7,7 +7,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -37,6 +39,8 @@ const ERR: Color = Color::Rgb(0xff, 0x6b, 0x7f);
 
 const DESC: &str = "Find & replace across every file, blazing fast";
 const DEBOUNCE: Duration = Duration::from_millis(90);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const INPUT_PREFIX: u16 = 7;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Default)]
@@ -97,6 +101,41 @@ impl Input {
         self.cur = 0;
         changed
     }
+    /// Returns `(start_char_index, visible_text, cursor_cell_offset)` for a viewport of `avail` cells.
+    fn visible_slice(&self, avail: usize) -> (usize, String, u16) {
+        if avail == 0 {
+            return (self.cur, String::new(), 0);
+        }
+        let chars: Vec<(char, usize)> = self.text.chars().map(|c| (c, char_width(c))).collect();
+        let mut start = 0usize;
+        let mut cur_w: usize = chars[..self.cur.min(chars.len())].iter().map(|(_, w)| *w).sum();
+        while start < self.cur && cur_w >= avail {
+            cur_w = cur_w.saturating_sub(chars[start].1);
+            start += 1;
+        }
+        let mut shown = String::new();
+        let mut used = 0usize;
+        for &(c, w) in &chars[start..] {
+            if used + w > avail {
+                break;
+            }
+            shown.push(c);
+            used += w;
+        }
+        (start, shown, cur_w as u16)
+    }
+    /// Maps a visual cell column (relative to the start of the text) to a character index.
+    fn char_index_at_col(&self, start: usize, target_col: usize) -> usize {
+        let mut w = 0usize;
+        for (i, c) in self.text.chars().skip(start).enumerate() {
+            let cw = char_width(c).max(1);
+            if target_col < w + cw {
+                return start + i;
+            }
+            w += cw;
+        }
+        self.len()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,6 +166,37 @@ enum Msg {
     Undone(usize, Vec<(String, String)>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FooterAction {
+    Apply,
+    ToggleSelected,
+    ToggleAll,
+    Undo,
+    Quit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalAction {
+    ConfirmApply,
+    Undo,
+    Dismiss,
+}
+
+#[derive(Default)]
+struct HitMap {
+    find: Rect,
+    find_scroll: usize,
+    replace: Rect,
+    replace_scroll: usize,
+    chips: [Rect; 4],
+    help_tip: Option<Rect>,
+    list: Rect,
+    rows: Vec<(u16, u16, usize)>,
+    footer: Vec<(Rect, FooterAction)>,
+    modal: Option<Rect>,
+    modal_actions: Vec<(Rect, ModalAction)>,
+}
+
 pub struct App {
     root: PathBuf,
     root_disp: String,
@@ -148,7 +218,9 @@ pub struct App {
     excluded: HashSet<PathBuf>,
     modal: Option<Modal>,
     undo: Option<Vec<(PathBuf, Vec<u8>)>>,
-    tick: usize,
+    started_at: Instant,
+    hit: HitMap,
+    last_click: Option<(Instant, usize)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     quit: bool,
@@ -183,7 +255,9 @@ impl App {
             excluded: HashSet::new(),
             modal: None,
             undo: None,
-            tick: 0,
+            started_at: Instant::now(),
+            hit: HitMap::default(),
+            last_click: None,
             tx,
             rx,
             quit: false,
@@ -194,10 +268,11 @@ impl App {
         while !self.quit {
             term.draw(|f| self.draw(f))?;
             if event::poll(Duration::from_millis(40))? {
-                match event::read()? {
-                    Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
-                    Event::Paste(s) => self.paste(&s),
-                    _ => {}
+                loop {
+                    self.handle_event(event::read()?);
+                    if self.quit || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
                 }
             }
             while let Ok(m) = self.rx.try_recv() {
@@ -206,10 +281,23 @@ impl App {
             if self.dirty_at.is_some_and(|t| t.elapsed() >= DEBOUNCE) {
                 self.start_search();
             }
-            self.tick = self.tick.wrapping_add(1);
         }
         self.cancel.store(true, Relaxed);
         Ok(())
+    }
+
+    fn handle_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
+            Event::Paste(s) => self.paste(&s),
+            Event::Mouse(m) => self.mouse(m),
+            _ => {}
+        }
+    }
+
+    fn spinner_frame(&self) -> &'static str {
+        let idx = (self.started_at.elapsed().as_millis() / 80) as usize;
+        SPINNER[idx % SPINNER.len()]
     }
 
     // ───────────────────────────── state ─────────────────────────────
@@ -291,6 +379,9 @@ impl App {
         }
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
         self.scroll = self.scroll.min(self.sel);
+        if self.rows.is_empty() && self.focus == Focus::Results {
+            self.focus = Focus::Find;
+        }
     }
 
     fn included(&self) -> (Vec<(PathBuf, String)>, usize, usize) {
@@ -322,6 +413,9 @@ impl App {
 
     fn apply(&mut self) {
         let Some(re) = self.re.clone() else { return };
+        self.cancel.store(true, Relaxed);
+        self.searching = false;
+        self.dirty_at = None;
         let (files, _, _) = self.included();
         let (q, tx) = (self.q.clone(), self.tx.clone());
         self.modal = Some(Modal::Working("Replacing"));
@@ -332,12 +426,26 @@ impl App {
 
     fn do_undo(&mut self) {
         let Some(files) = self.undo.take() else { return };
+        self.cancel.store(true, Relaxed);
+        self.searching = false;
+        self.dirty_at = None;
         let (root, tx) = (self.root.clone(), self.tx.clone());
         self.modal = Some(Modal::Working("Undoing"));
         std::thread::spawn(move || {
             let (n, failed) = engine::undo(&files, &root);
             let _ = tx.send(Msg::Undone(n, failed));
         });
+    }
+
+    fn toggle_option(&mut self, idx: usize) {
+        match idx {
+            0 => self.q.case = !self.q.case,
+            1 => self.q.word = !self.q.word,
+            2 => self.q.regex = !self.q.regex,
+            3 => self.q.hidden = !self.q.hidden,
+            _ => return,
+        }
+        self.changed();
     }
 
     fn row_file(&self, i: usize) -> Option<usize> {
@@ -371,16 +479,51 @@ impl App {
         self.sel = (self.sel as isize + d).clamp(0, n - 1) as usize;
     }
 
+    fn scroll_list(&mut self, delta: isize) {
+        if self.rows.is_empty() || self.list_h == 0 {
+            return;
+        }
+        let n = self.rows.len();
+        if delta > 0 {
+            let mut max_scroll = n.saturating_sub(1);
+            let mut used = 0usize;
+            for i in (0..n).rev() {
+                let rh = self.row_height(self.rows[i]);
+                if used + rh > self.list_h {
+                    break;
+                }
+                used += rh;
+                max_scroll = i;
+            }
+            self.scroll = (self.scroll + delta as usize).min(max_scroll);
+            if self.sel < self.scroll {
+                self.sel = self.scroll;
+            }
+        } else if delta < 0 {
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+            let mut used = 0usize;
+            let mut last_vis = self.scroll;
+            for i in self.scroll..n {
+                let rh = self.row_height(self.rows[i]);
+                if used + rh > self.list_h && i > self.scroll {
+                    break;
+                }
+                used += rh;
+                last_vis = i;
+            }
+            if self.sel > last_vis {
+                self.sel = last_vis;
+            }
+        }
+    }
+
     fn jump_file(&mut self, forward: bool) {
-        let cur = self.row_file(self.sel);
         let idx: Box<dyn Iterator<Item = usize>> =
             if forward { Box::new(self.sel + 1..self.rows.len()) } else { Box::new((0..self.sel).rev()) };
         for i in idx {
-            if let Row::File(f) = self.rows[i] {
-                if forward || Some(f) != cur || i < self.sel {
-                    self.sel = i;
-                    return;
-                }
+            if matches!(self.rows[i], Row::File(_)) {
+                self.sel = i;
+                return;
             }
         }
     }
@@ -388,7 +531,13 @@ impl App {
     // ───────────────────────────── input ─────────────────────────────
 
     fn paste(&mut self, s: &str) {
+        if self.modal.is_some() {
+            return;
+        }
         let s = s.lines().next().unwrap_or("");
+        if s.is_empty() {
+            return;
+        }
         let input = match self.focus {
             Focus::Replace => &mut self.replace,
             _ => {
@@ -402,10 +551,109 @@ impl App {
         self.changed();
     }
 
+    fn mouse(&mut self, m: MouseEvent) {
+        let pos = Position::new(m.column, m.row);
+        if let Some(modal) = &self.modal {
+            if matches!(modal, Modal::Working(_)) {
+                return;
+            }
+            if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left | MouseButton::Right | MouseButton::Middle)) {
+                return;
+            }
+            for &(rect, action) in &self.hit.modal_actions {
+                if rect.contains(pos) {
+                    match action {
+                        ModalAction::ConfirmApply => self.apply(),
+                        ModalAction::Undo => self.do_undo(),
+                        ModalAction::Dismiss => self.modal = None,
+                    }
+                    return;
+                }
+            }
+            match modal {
+                Modal::Confirm { .. } => {
+                    if self.hit.modal.is_none_or(|r| !r.contains(pos)) {
+                        self.modal = None;
+                    }
+                }
+                Modal::Report(_) | Modal::Undone { .. } | Modal::Help => {
+                    self.modal = None;
+                }
+                Modal::Working(_) => {}
+            }
+            return;
+        }
+
+        match m.kind {
+            MouseEventKind::ScrollDown => self.scroll_list(3),
+            MouseEventKind::ScrollUp => self.scroll_list(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.hit.find.contains(pos) {
+                    self.focus = Focus::Find;
+                    let col = m.column.saturating_sub(self.hit.find.x + INPUT_PREFIX) as usize;
+                    self.find.cur = self.find.char_index_at_col(self.hit.find_scroll, col);
+                    return;
+                }
+                if self.hit.replace.contains(pos) {
+                    self.focus = Focus::Replace;
+                    let col = m.column.saturating_sub(self.hit.replace.x + INPUT_PREFIX) as usize;
+                    self.replace.cur = self.replace.char_index_at_col(self.hit.replace_scroll, col);
+                    return;
+                }
+                for (i, rect) in self.hit.chips.iter().enumerate() {
+                    if rect.contains(pos) {
+                        self.toggle_option(i);
+                        return;
+                    }
+                }
+                if self.hit.help_tip.is_some_and(|r| r.contains(pos)) {
+                    self.modal = Some(Modal::Help);
+                    return;
+                }
+                if self.hit.list.contains(pos) {
+                    if let Some(&(_, _, row_idx)) = self.hit.rows.iter().find(|&&(y0, y1, _)| m.row >= y0 && m.row < y1) {
+                        let now = Instant::now();
+                        let dbl = self.last_click.is_some_and(|(t, idx)| idx == row_idx && now.duration_since(t) <= DOUBLE_CLICK);
+                        self.last_click = if dbl { None } else { Some((now, row_idx)) };
+                        self.focus = Focus::Results;
+                        self.sel = row_idx;
+                        let on_marker = matches!(self.rows.get(row_idx), Some(Row::File(_)))
+                            && m.column >= self.hit.list.x
+                            && m.column < self.hit.list.x + 3;
+                        if on_marker || (dbl && matches!(self.rows.get(row_idx), Some(Row::File(_)))) {
+                            self.toggle_selected();
+                        }
+                        return;
+                    }
+                }
+                for &(rect, action) in &self.hit.footer {
+                    if rect.contains(pos) {
+                        match action {
+                            FooterAction::Apply => self.ask_apply(),
+                            FooterAction::ToggleSelected => self.toggle_selected(),
+                            FooterAction::ToggleAll => self.toggle_all(),
+                            FooterAction::Undo => self.do_undo(),
+                            FooterAction::Quit => self.quit = true,
+                        }
+                        return;
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) if self.hit.list.contains(pos) => {
+                if let Some(&(_, _, row_idx)) = self.hit.rows.iter().find(|&&(y0, y1, _)| m.row >= y0 && m.row < y1) {
+                    self.focus = Focus::Results;
+                    self.sel = row_idx;
+                    self.toggle_selected();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
-        if ctrl && !alt && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+        if ctrl && !alt && matches!(k.code, KeyCode::Char('c' | 'C' | 'q' | 'Q')) {
             self.quit = true;
             return;
         }
@@ -414,12 +662,12 @@ impl App {
             match m {
                 Modal::Working(_) => {}
                 Modal::Confirm { .. } => match k.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.apply(),
+                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.apply(),
                     _ => self.modal = None,
                 },
                 Modal::Report(_) => match k.code {
-                    KeyCode::Char('u') | KeyCode::Char('U') if self.undo.is_some() => self.do_undo(),
-                    KeyCode::Char('z') if ctrl && self.undo.is_some() => self.do_undo(),
+                    KeyCode::Char('u' | 'U') if self.undo.is_some() => self.do_undo(),
+                    KeyCode::Char('z' | 'Z') if ctrl && self.undo.is_some() => self.do_undo(),
                     _ => self.modal = None,
                 },
                 Modal::Undone { .. } | Modal::Help => self.modal = None,
@@ -427,7 +675,7 @@ impl App {
             return;
         }
 
-        // Option toggles: Alt+letter (AltGr = Ctrl+Alt types characters, so it is not a toggle) or F1-F5.
+        // Option toggles: Alt+letter (AltGr = Ctrl+Alt types characters, so it is not a toggle) or F2-F5.
         let opt = match (k.code, alt && !ctrl) {
             (KeyCode::Char('c' | 'C'), true) | (KeyCode::F(2), _) => Some(0),
             (KeyCode::Char('w' | 'W'), true) | (KeyCode::F(3), _) => Some(1),
@@ -436,13 +684,7 @@ impl App {
             _ => None,
         };
         if let Some(o) = opt {
-            match o {
-                0 => self.q.case = !self.q.case,
-                1 => self.q.word = !self.q.word,
-                2 => self.q.regex = !self.q.regex,
-                _ => self.q.hidden = !self.q.hidden,
-            }
-            self.changed();
+            self.toggle_option(o);
             return;
         }
 
@@ -451,15 +693,15 @@ impl App {
                 self.quit = true;
                 return;
             }
-            KeyCode::F(1) | KeyCode::Char('?') if self.focus == Focus::Results => {
-                self.modal = Some(Modal::Help);
-                return;
-            }
             KeyCode::F(1) => {
                 self.modal = Some(Modal::Help);
                 return;
             }
-            KeyCode::Char('z') if ctrl => {
+            KeyCode::Char('?') if self.focus == Focus::Results && !ctrl && !alt => {
+                self.modal = Some(Modal::Help);
+                return;
+            }
+            KeyCode::Char('z' | 'Z') if ctrl && !alt => {
                 self.do_undo();
                 return;
             }
@@ -493,16 +735,20 @@ impl App {
         if self.focus == Focus::Results {
             match k.code {
                 KeyCode::Up if self.sel == 0 => self.focus = Focus::Replace,
-                KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
-                KeyCode::Right | KeyCode::Char('n') => self.jump_file(true),
-                KeyCode::Left | KeyCode::Char('p') => self.jump_file(false),
+                KeyCode::Up => self.move_sel(-1),
+                KeyCode::Char('k' | 'K') if !ctrl && !alt => self.move_sel(-1),
+                KeyCode::Down => self.move_sel(1),
+                KeyCode::Char('j' | 'J') if !ctrl && !alt => self.move_sel(1),
+                KeyCode::Right => self.jump_file(true),
+                KeyCode::Char('n' | 'N') if !ctrl && !alt => self.jump_file(true),
+                KeyCode::Left => self.jump_file(false),
+                KeyCode::Char('p' | 'P') if !ctrl && !alt => self.jump_file(false),
                 KeyCode::Home => self.sel = 0,
                 KeyCode::End => self.sel = self.rows.len().saturating_sub(1),
-                KeyCode::Char(' ') | KeyCode::Char('x') => self.toggle_selected(),
-                KeyCode::Char('a') => self.toggle_all(),
+                KeyCode::Char(' ' | 'x' | 'X') if !ctrl && !alt => self.toggle_selected(),
+                KeyCode::Char('a' | 'A') if !ctrl && !alt => self.toggle_all(),
                 KeyCode::Enter => self.ask_apply(),
-                KeyCode::Char(c) if !ctrl && !alt => {
+                KeyCode::Char(c) if ctrl == alt => {
                     // Typing in the results jumps back to the find field.
                     self.focus = Focus::Find;
                     self.find.cur = self.find.len();
@@ -523,9 +769,9 @@ impl App {
             _ => {
                 let input = if self.focus == Focus::Find { &mut self.find } else { &mut self.replace };
                 let changed = match k.code {
-                    KeyCode::Char('u') if ctrl => input.clear(),
-                    KeyCode::Char('w') | KeyCode::Char('h') | KeyCode::Backspace if ctrl && !alt => input.delete_word(),
-                    KeyCode::Char(c) if !ctrl || alt => {
+                    KeyCode::Char('u' | 'U') if ctrl && !alt => input.clear(),
+                    KeyCode::Char('w' | 'W' | 'h' | 'H') | KeyCode::Backspace if ctrl && !alt => input.delete_word(),
+                    KeyCode::Char(c) if ctrl == alt => {
                         input.insert(c);
                         true
                     }
@@ -559,6 +805,7 @@ impl App {
     // ───────────────────────────── drawing ─────────────────────────────
 
     pub fn draw(&mut self, f: &mut Frame) {
+        self.hit = HitMap::default();
         let area = f.area();
         let full = area.height >= 30 && area.width >= 60;
         let header_h = if full { banner::HEIGHT as u16 + 2 } else { 2 };
@@ -581,24 +828,44 @@ impl App {
         self.draw_header(f, header, full);
         // Option chips sit at the right end of the Tips line; the tips give way when space runs out.
         let chips = self.option_chips();
-        let cw: u16 = chips.iter().map(|s| s.width() as u16).sum();
-        let tips_line = Line::from(vec![
+        let chip_widths: [u16; 4] = [
+            (chips[0].width() + chips[1].width()) as u16,
+            (chips[2].width() + chips[3].width()) as u16,
+            (chips[4].width() + chips[5].width()) as u16,
+            (chips[6].width() + chips[7].width()) as u16,
+        ];
+        let cw: u16 = chip_widths.iter().sum();
+        let tips_prefix = vec![
             Span::styled("  Tips: ", Style::new().fg(MUTED)),
             key_hint("Tab"),
             Span::styled(" switch field · ", Style::new().fg(FAINT)),
             key_hint("Enter"),
             Span::styled(" apply · ", Style::new().fg(FAINT)),
-            key_hint("F1"),
-            Span::styled(" all keys", Style::new().fg(FAINT)),
-        ]);
-        if cw + 2 <= tips.width {
+        ];
+        let help_spans = vec![key_hint("F1"), Span::styled(" all keys", Style::new().fg(FAINT))];
+        let prefix_w: u16 = tips_prefix.iter().map(|s| s.width() as u16).sum();
+        let help_w: u16 = help_spans.iter().map(|s| s.width() as u16).sum();
+        let mut tips_all = tips_prefix;
+        tips_all.extend(help_spans);
+        let tips_line = Line::from(tips_all);
+        let chips_x = if cw + 2 <= tips.width {
             let room = tips.width - cw - 1;
             if tips_line.width() as u16 + 2 <= room {
                 f.render_widget(Paragraph::new(tips_line), tips);
+                self.hit.help_tip = Some(Rect { x: tips.x + prefix_w, y: tips.y, width: help_w, height: tips.height });
             }
-            f.render_widget(Paragraph::new(Line::from(chips)), Rect { x: tips.x + room, width: cw, ..tips });
+            let x = tips.x + room;
+            f.render_widget(Paragraph::new(Line::from(chips)), Rect { x, width: cw, ..tips });
+            x
         } else {
             f.render_widget(Paragraph::new(Line::from(chips)), tips);
+            tips.x
+        };
+        let mut cx = chips_x;
+        for (i, w) in chip_widths.into_iter().enumerate() {
+            let clipped = w.min(tips.right().saturating_sub(cx));
+            self.hit.chips[i] = Rect { x: cx, y: tips.y, width: clipped, height: tips.height };
+            cx = cx.saturating_add(w);
         }
         for r in [r1, r2, r3] {
             f.render_widget(Paragraph::new("─".repeat(r.width as usize)).fg(RULE), r);
@@ -614,13 +881,17 @@ impl App {
     fn draw_header(&self, f: &mut Frame, area: Rect, full: bool) {
         let version = env!("CARGO_PKG_VERSION");
         if !full {
+            if area.height == 0 {
+                return;
+            }
             let mut spans = vec![Span::raw("  ")];
             for (i, c) in "GALAXY".chars().enumerate() {
                 spans.push(Span::styled(format!("{c} "), Style::new().fg(banner::gradient(i as f32 / 5.0)).bold()));
             }
             spans.push(Span::styled(format!(" v{version}  "), Style::new().fg(MUTED)));
             spans.push(Span::styled(format!("~ {}", self.root_disp), Style::new().fg(MUTED)));
-            f.render_widget(Paragraph::new(Line::from(spans)), Rect { y: area.y + 1, height: 1, ..area });
+            let y = area.y + area.height.saturating_sub(1);
+            f.render_widget(Paragraph::new(Line::from(spans)), Rect { y, height: 1, ..area });
             return;
         }
         let logo = Rect { x: area.x + 2, y: area.y + 1, width: (banner::WIDTH as u16).min(area.width.saturating_sub(2)), height: banner::HEIGHT as u16 };
@@ -653,7 +924,7 @@ impl App {
         );
     }
 
-    fn draw_input(&self, f: &mut Frame, area: Rect, which: Focus) {
+    fn draw_input(&mut self, f: &mut Frame, area: Rect, which: Focus) {
         let focused = self.focus == which;
         let (label, input, placeholder) = match which {
             Focus::Find => ("find", &self.find, "Type the text to find"),
@@ -664,19 +935,24 @@ impl App {
             Span::styled(if focused { "> " } else { "  " }, prompt_style),
             Span::styled(format!("{label} "), if focused { Style::new().fg(CYAN) } else { Style::new().fg(MUTED) }),
         ];
-        let prefix = 7u16;
-        let avail = area.width.saturating_sub(prefix + 1) as usize;
-        // Keep the cursor in view on long input.
-        let start = input.cur.saturating_sub(avail.saturating_sub(1));
+        let avail = area.width.saturating_sub(INPUT_PREFIX + 1) as usize;
+        let (start, shown, cur_off) = input.visible_slice(avail);
+        if which == Focus::Find {
+            self.hit.find = area;
+            self.hit.find_scroll = start;
+        } else {
+            self.hit.replace = area;
+            self.hit.replace_scroll = start;
+        }
         if input.text.is_empty() {
             spans.push(Span::styled(placeholder, Style::new().fg(FAINT)));
         } else {
-            let shown: String = input.text.chars().skip(start).take(avail).collect();
             spans.push(Span::styled(shown, Style::new().fg(TEXT)));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
-        if focused && self.modal.is_none() {
-            f.set_cursor_position(Position::new(area.x + prefix + (input.cur - start) as u16, area.y));
+        if focused && self.modal.is_none() && area.height > 0 && area.width > INPUT_PREFIX {
+            let cx = (area.x + INPUT_PREFIX + cur_off).min(area.right().saturating_sub(1));
+            f.set_cursor_position(Position::new(cx, area.y));
         }
     }
 
@@ -686,7 +962,7 @@ impl App {
             left.push(Span::styled("✗ ", Style::new().fg(ERR).bold()));
             left.push(Span::styled(e.clone(), Style::new().fg(ERR)));
         } else if self.searching {
-            left.push(Span::styled(format!("{} ", SPINNER[self.tick / 2 % SPINNER.len()]), Style::new().fg(AQUA)));
+            left.push(Span::styled(format!("{} ", self.spinner_frame()), Style::new().fg(AQUA)));
             left.push(Span::styled("Searching…", Style::new().fg(MUTED)));
         } else if let Some(r) = &self.result {
             let (files, matches, excluded) = self.included();
@@ -748,6 +1024,8 @@ impl App {
 
     fn draw_list(&mut self, f: &mut Frame, area: Rect) {
         self.list_h = area.height as usize;
+        self.hit.list = area;
+        self.hit.rows.clear();
         let Some(res) = &self.result else {
             let msg = if self.error.is_some() || self.searching {
                 vec![]
@@ -780,6 +1058,7 @@ impl App {
         let mut lines: Vec<Line> = Vec::with_capacity(h);
         let mut i = self.scroll;
         while lines.len() < h && i < self.rows.len() {
+            let row_y0 = area.y + lines.len() as u16;
             let row = self.rows[i];
             let selected = focus && i == self.sel;
             let bg = if selected { SEL_BG } else { Color::Reset };
@@ -811,12 +1090,13 @@ impl App {
                     let lh = &hit.lines[li];
                     let num = format!("{:>7} ", lh.line_no);
                     let gutter = Style::new().fg(FAINT);
+                    let bar = Span::styled(if selected { "▌" } else { " " }, Style::new().fg(AQUA));
                     let mut a = vec![
-                        Span::styled(if selected { "▌" } else { " " }, Style::new().fg(AQUA)),
+                        bar.clone(),
                         Span::styled(num, gutter),
                         Span::styled("- ", Style::new().fg(if off { FAINT } else { OLD_FG })),
                     ];
-                    let mut b = vec![Span::raw(" "), Span::styled("        ", gutter), Span::styled("+ ", Style::new().fg(if off { FAINT } else { OK }))];
+                    let mut b = vec![bar, Span::styled("        ", gutter), Span::styled("+ ", Style::new().fg(if off { FAINT } else { OK }))];
                     for (t, k) in &lh.old {
                         a.push(seg_span(t, *k, off));
                     }
@@ -841,31 +1121,60 @@ impl App {
                     ));
                 }
             }
+            let row_y1 = area.y + lines.len() as u16;
+            self.hit.rows.push((row_y0, row_y1, i));
             i += 1;
         }
         f.render_widget(Paragraph::new(lines), area);
     }
 
-    fn draw_footer(&self, f: &mut Frame, area: Rect) {
+    fn draw_footer(&mut self, f: &mut Frame, area: Rect) {
+        self.hit.footer.clear();
         let sep = || Span::styled("  ·  ", Style::new().fg(FAINT));
-        let mut spans = vec![Span::raw("  "), key_hint("Enter"), Span::styled(" apply", Style::new().fg(MUTED))];
+        let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+        let mut x = area.x + 2;
+        let mut push_item = |spans: &mut Vec<Span<'static>>, key: &str, label: &str, action: Option<FooterAction>| {
+            if spans.len() > 1 {
+                let s = sep();
+                x = x.saturating_add(s.width() as u16);
+                spans.push(s);
+            }
+            let k = key_hint(key);
+            let l = Span::styled(label.to_string(), Style::new().fg(MUTED));
+            let w = (k.width() + l.width()) as u16;
+            if let Some(act) = action {
+                let clipped = w.min(area.right().saturating_sub(x));
+                if clipped > 0 {
+                    self.hit.footer.push((Rect { x, y: area.y, width: clipped, height: area.height }, act));
+                }
+            }
+            x = x.saturating_add(w);
+            spans.push(k);
+            spans.push(l);
+        };
+
+        push_item(&mut spans, "Enter", " apply", Some(FooterAction::Apply));
         if self.focus == Focus::Results {
-            spans.extend([sep(), key_hint("Space"), Span::styled(" include/exclude file", Style::new().fg(MUTED))]);
-            spans.extend([sep(), key_hint("A"), Span::styled(" all", Style::new().fg(MUTED))]);
-            spans.extend([sep(), key_hint("←→"), Span::styled(" files", Style::new().fg(MUTED))]);
+            push_item(&mut spans, "Space", " include/exclude file", Some(FooterAction::ToggleSelected));
+            push_item(&mut spans, "A", " all", Some(FooterAction::ToggleAll));
+            push_item(&mut spans, "←→", " files", None);
         } else {
-            spans.extend([sep(), key_hint("Tab"), Span::styled(" next field", Style::new().fg(MUTED))]);
+            push_item(&mut spans, "Tab", " next field", None);
         }
-        spans.extend([sep(), key_hint("↑↓"), Span::styled(" move", Style::new().fg(MUTED))]);
+        push_item(&mut spans, "↑↓", " move", None);
         if self.undo.is_some() {
-            spans.extend([sep(), key_hint("Ctrl+Z"), Span::styled(" undo", Style::new().fg(MUTED))]);
+            push_item(&mut spans, "Ctrl+Z", " undo", Some(FooterAction::Undo));
         }
-        spans.extend([sep(), key_hint("Esc"), Span::styled(" quit", Style::new().fg(MUTED))]);
+        push_item(&mut spans, "Esc", " quit", Some(FooterAction::Quit));
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn draw_modal(&self, f: &mut Frame, area: Rect) {
+    fn draw_modal(&mut self, f: &mut Frame, area: Rect) {
+        self.hit.modal = None;
+        self.hit.modal_actions.clear();
         let Some(m) = &self.modal else { return };
+        // Track clickable action spans as `(body_line_idx, start_col, width, action)`.
+        let mut pending_actions: Vec<(usize, u16, u16, ModalAction)> = Vec::new();
         let (title, color, body): (&str, Color, Vec<Line>) = match m {
             Modal::Confirm { files, matches, excluded } => {
                 let verb = if self.q.replace.is_empty() { "Delete" } else { "Replace" };
@@ -892,14 +1201,26 @@ impl App {
                     body.push(Line::from(Span::styled(format!("{excluded} excluded {} left untouched", plural(*excluded, "file", "files")), Style::new().fg(MUTED))));
                 }
                 body.push(Line::from(""));
-                body.push(Line::from(vec![key_hint("Y"), Span::styled(" / ", Style::new().fg(FAINT)), key_hint("Enter"), Span::styled(" replace     ", Style::new().fg(MUTED)), key_hint("N"), Span::styled(" / ", Style::new().fg(FAINT)), key_hint("Esc"), Span::styled(" cancel", Style::new().fg(MUTED))]));
+                let btn_row = body.len();
+                let ok_spans = vec![key_hint("Y"), Span::styled(" / ", Style::new().fg(FAINT)), key_hint("Enter"), Span::styled(" replace", Style::new().fg(MUTED))];
+                let gap = Span::raw("     ");
+                let cancel_spans = vec![key_hint("N"), Span::styled(" / ", Style::new().fg(FAINT)), key_hint("Esc"), Span::styled(" cancel", Style::new().fg(MUTED))];
+                let ok_w: u16 = ok_spans.iter().map(|s| s.width() as u16).sum();
+                let gap_w: u16 = gap.width() as u16;
+                let cancel_w: u16 = cancel_spans.iter().map(|s| s.width() as u16).sum();
+                pending_actions.push((btn_row, 0, ok_w, ModalAction::ConfirmApply));
+                pending_actions.push((btn_row, ok_w + gap_w, cancel_w, ModalAction::Dismiss));
+                let mut line_spans = ok_spans;
+                line_spans.push(gap);
+                line_spans.extend(cancel_spans);
+                body.push(Line::from(line_spans));
                 (" Apply ", AQUA, body)
             }
             Modal::Working(what) => (
                 " Working ",
                 AQUA,
                 vec![Line::from(vec![
-                    Span::styled(format!("{} ", SPINNER[self.tick / 2 % SPINNER.len()]), Style::new().fg(AQUA)),
+                    Span::styled(format!("{} ", self.spinner_frame()), Style::new().fg(AQUA)),
                     Span::styled(format!("{what}…"), Style::new().fg(TEXT)),
                 ])],
             ),
@@ -916,7 +1237,19 @@ impl App {
                 failures(&mut body, &r.failed);
                 body.push(Line::from(""));
                 if self.undo.is_some() {
-                    body.push(Line::from(vec![key_hint("U"), Span::styled(" undo     ", Style::new().fg(MUTED)), key_hint("any key"), Span::styled(" continue", Style::new().fg(MUTED))]));
+                    let btn_row = body.len();
+                    let undo_spans = vec![key_hint("U"), Span::styled(" undo", Style::new().fg(MUTED))];
+                    let gap = Span::raw("     ");
+                    let cont_spans = vec![key_hint("any key"), Span::styled(" continue", Style::new().fg(MUTED))];
+                    let undo_w: u16 = undo_spans.iter().map(|s| s.width() as u16).sum();
+                    let gap_w: u16 = gap.width() as u16;
+                    let cont_w: u16 = cont_spans.iter().map(|s| s.width() as u16).sum();
+                    pending_actions.push((btn_row, 0, undo_w, ModalAction::Undo));
+                    pending_actions.push((btn_row, undo_w + gap_w, cont_w, ModalAction::Dismiss));
+                    let mut line_spans = undo_spans;
+                    line_spans.push(gap);
+                    line_spans.extend(cont_spans);
+                    body.push(Line::from(line_spans));
                 } else {
                     if r.files_changed > 0 {
                         body.push(Line::from(Span::styled("Too much data to keep an undo copy.", Style::new().fg(FAINT))));
@@ -953,6 +1286,8 @@ impl App {
                         row("A", "include or exclude all files"),
                         row("← →  N P", "previous / next file"),
                         row("PgUp PgDn", "scroll results"),
+                        row("Click / Wheel", "focus fields, toggle chips, scroll & select"),
+                        row("Right-click", "include or exclude clicked file"),
                         row("Ctrl+U", "clear field"),
                         row("Ctrl+W", "delete word"),
                         row("Ctrl+Z", "undo the last replace"),
@@ -965,6 +1300,19 @@ impl App {
         let w = w.min(area.width.saturating_sub(2));
         let h = (body.len() as u16 + 4).min(area.height);
         let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+        self.hit.modal = Some(r);
+        let inner_x = r.x + 3; // 1 border + 2 left padding
+        let inner_y = r.y + 2; // 1 border + 1 top padding
+        for (line_idx, col, bw, action) in pending_actions {
+            let y = inner_y.saturating_add(line_idx as u16);
+            if y < r.bottom().saturating_sub(1) {
+                let x = inner_x.saturating_add(col);
+                let clipped = bw.min(r.right().saturating_sub(1).saturating_sub(x));
+                if clipped > 0 {
+                    self.hit.modal_actions.push((Rect { x, y, width: clipped, height: 1 }, action));
+                }
+            }
+        }
         f.render_widget(Clear, r);
         f.render_widget(
             Paragraph::new(body).block(
@@ -1034,7 +1382,7 @@ pub fn group(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1118,4 +1466,154 @@ pub fn snapshot(root: PathBuf, w: u16, h: u16, find: &str, replace: &str) -> Str
 
 fn unicode_width(s: &str) -> usize {
     Span::raw(s).width()
+}
+
+fn char_width(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    unicode_width(c.encode_utf8(&mut buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("galaxy-ui-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) {
+        let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+    }
+
+    fn run_search(app: &mut App) {
+        app.changed();
+        app.start_search();
+        if app.searching {
+            if let Ok(m) = app.rx.recv() {
+                app.message(m);
+            }
+        }
+    }
+
+    fn click(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+    }
+
+    #[test]
+    fn mouse_inputs_chips_and_list() {
+        let d = tmp_dir("mouse");
+        std::fs::write(d.join("a.txt"), "alpha\nbeta\nalpha\n").unwrap();
+        std::fs::write(d.join("b.txt"), "alpha one\nalpha two\n").unwrap();
+        let mut app = App::new(d.clone());
+        for c in "alpha".chars() {
+            app.find.insert(c);
+        }
+        run_search(&mut app);
+        render(&mut app, 100, 35);
+
+        // Click Replace field -> focuses Replace and sets cursor to 0.
+        let rep = app.hit.replace;
+        app.mouse(click(MouseEventKind::Down(MouseButton::Left), rep.x + INPUT_PREFIX + 5, rep.y));
+        assert!(app.focus == Focus::Replace);
+        assert_eq!(app.replace.cur, 0);
+
+        // Click Find field at column 2 ("al|pha") -> focuses Find and places cursor at index 2.
+        let find = app.hit.find;
+        app.mouse(click(MouseEventKind::Down(MouseButton::Left), find.x + INPUT_PREFIX + 2, find.y));
+        assert!(app.focus == Focus::Find);
+        assert_eq!(app.find.cur, 2);
+
+        // Click Case chip (index 0) -> toggles case sensitivity.
+        let case_before = app.q.case;
+        let chip0 = app.hit.chips[0];
+        app.mouse(click(MouseEventKind::Down(MouseButton::Left), chip0.x + 1, chip0.y));
+        assert_eq!(app.q.case, !case_before);
+
+        // Click on first file row's ◉ marker -> focuses Results and excludes file a.txt.
+        let (y0, _, row_idx) = app.hit.rows[0];
+        assert_eq!(row_idx, 0);
+        app.mouse(click(MouseEventKind::Down(MouseButton::Left), app.hit.list.x + 1, y0));
+        assert!(app.focus == Focus::Results);
+        assert_eq!(app.sel, 0);
+        assert_eq!(app.excluded.len(), 1);
+
+        // Right-click on a line row of a.txt -> re-includes a.txt.
+        let (line_y, _, _) = app.hit.rows[1];
+        app.mouse(click(MouseEventKind::Down(MouseButton::Right), app.hit.list.x + 10, line_y));
+        assert!(app.excluded.is_empty());
+
+        // Mouse wheel down scrolls the list.
+        render(&mut app, 100, 18); // small height so list overflows
+        let before_scroll = app.scroll;
+        app.mouse(click(MouseEventKind::ScrollDown, app.hit.list.x + 5, app.hit.list.y));
+        assert!(app.scroll > before_scroll);
+
+        // Click F1 help tip -> opens Help modal, click anywhere -> closes it.
+        render(&mut app, 120, 35);
+        let tip = app.hit.help_tip.expect("help tip visible at width 120");
+        app.mouse(click(MouseEventKind::Down(MouseButton::Left), tip.x + 1, tip.y));
+        assert!(matches!(app.modal, Some(Modal::Help)));
+        app.mouse(click(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        assert!(app.modal.is_none());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn key_and_paste_edge_cases() {
+        let d = tmp_dir("keys");
+        std::fs::write(d.join("a.txt"), "hello world\n").unwrap();
+        let mut app = App::new(d.clone());
+
+        // Alt+a should NOT insert 'a' into Find.
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        assert_eq!(app.find.text, "");
+
+        // AltGr (Ctrl+Alt) SHOULD insert '@'.
+        app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        assert_eq!(app.find.text, "@");
+        app.find.clear();
+
+        // Paste is ignored while a modal is open.
+        app.modal = Some(Modal::Help);
+        app.paste("hello");
+        assert_eq!(app.find.text, "");
+        app.modal = None;
+
+        // Uppercase 'A' in Results toggles all instead of typing into Find.
+        app.paste("hello");
+        run_search(&mut app);
+        app.focus = Focus::Results;
+        app.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert!(app.focus == Focus::Results);
+        assert_eq!(app.excluded.len(), 1);
+        assert_eq!(app.find.text, "hello");
+
+        // When results become empty while focused on Results, focus returns to Find.
+        app.find.text = "does_not_exist_xyz".into();
+        run_search(&mut app);
+        assert!(app.focus == Focus::Find);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn wide_unicode_input_cursor_mapping() {
+        let mut input = Input::default();
+        for c in "a日本b".chars() {
+            input.insert(c);
+        }
+        // Widths: 'a'(1) at 0, '日'(2) at 1..3, '本'(2) at 3..5, 'b'(1) at 5
+        assert_eq!(input.char_index_at_col(0, 0), 0);
+        assert_eq!(input.char_index_at_col(0, 1), 1);
+        assert_eq!(input.char_index_at_col(0, 2), 1);
+        assert_eq!(input.char_index_at_col(0, 3), 2);
+        assert_eq!(input.char_index_at_col(0, 5), 3);
+        assert_eq!(input.char_index_at_col(0, 6), 4);
+    }
 }

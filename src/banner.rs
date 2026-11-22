@@ -52,11 +52,11 @@ pub fn lines() -> Vec<Line<'static>> {
         x >= 1 && y >= 1 && (x as usize) < w && (y as usize) < h && fill[y as usize - 1][x as usize - 1]
     };
     let mut out = Vec::with_capacity(h);
-    for y in 0..h {
+    for (y, row) in fill.iter().enumerate() {
         let mut spans = Vec::with_capacity(w);
-        for x in 0..w {
+        for (x, &filled) in row.iter().enumerate() {
             let color = gradient(x as f32 / (w - 1) as f32);
-            if fill[y][x] {
+            if filled {
                 spans.push(Span::styled("█", Style::new().fg(color)));
                 continue;
             }

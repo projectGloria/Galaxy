@@ -1,8 +1,8 @@
 //! Search and replace engine: a parallel, .gitignore-aware directory walk (the `ignore` crate, as in ripgrep),
 //! byte-level regex matching, previews with line numbers, in-place writes and an in-memory undo.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -112,8 +112,34 @@ pub fn walker(root: &Path, hidden: bool) -> WalkBuilder {
         .parents(std_filters)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
     wb
+}
+
+/// Reads a file only if its first `BINARY_SNIFF` bytes contain no NUL byte.
+/// Returns `Ok(None)` for binary files without loading the rest of the file into memory.
+fn read_text_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; BINARY_SNIFF];
+    let mut n = 0;
+    while n < head.len() {
+        match file.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if memchr(0, &head[..n]).is_some() {
+        return Ok(None);
+    }
+    let cap = file.metadata().map(|m| m.len() as usize).unwrap_or(n).max(n);
+    let mut data = Vec::with_capacity(cap);
+    data.extend_from_slice(&head[..n]);
+    if n == head.len() {
+        file.read_to_end(&mut data)?;
+    }
+    Ok(Some(data))
 }
 
 fn rel_of(root: &Path, p: &Path) -> String {
@@ -150,18 +176,18 @@ pub fn search(root: &Path, q: &Query, re: &Regex, cancel: &AtomicBool) -> Option
             if !e.file_type().is_some_and(|t| t.is_file()) {
                 return WalkState::Continue;
             }
-            let data = match fs::read(e.path()) {
-                Ok(d) => d,
+            let data = match read_text_file(e.path()) {
+                Ok(Some(d)) => d,
+                Ok(None) => {
+                    binary.fetch_add(1, Relaxed);
+                    return WalkState::Continue;
+                }
                 Err(_) => {
                     errors.fetch_add(1, Relaxed);
                     return WalkState::Continue;
                 }
             };
             bytes.fetch_add(data.len() as u64, Relaxed);
-            if memchr(0, &data[..data.len().min(BINARY_SNIFF)]).is_some() {
-                binary.fetch_add(1, Relaxed);
-                return WalkState::Continue;
-            }
             files.fetch_add(1, Relaxed);
             let count = re.find_iter(&data).count();
             if count == 0 {
@@ -185,7 +211,7 @@ pub fn search(root: &Path, q: &Query, re: &Regex, cancel: &AtomicBool) -> Option
         return None;
     }
     let mut hits = hits.into_inner().unwrap();
-    hits.sort_unstable_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    hits.sort_by_cached_key(|h| (h.rel.to_lowercase(), h.rel.clone()));
     let matches = hits.iter().map(|h| h.count).sum();
     let stats = Stats {
         files: files.into_inner(),
@@ -320,11 +346,13 @@ pub struct ApplyReport {
     pub undo: Option<Vec<(PathBuf, Vec<u8>)>>,
 }
 
+type FileApplyResult = Result<Option<(usize, PathBuf, Vec<u8>)>, (String, String)>;
+
 /// Replaces every match in `files` (path, display name), in parallel. Each file is re-read, so the counts are
 /// what was really written.
 pub fn apply(files: &[(PathBuf, String)], q: &Query, re: &Regex) -> ApplyReport {
     let t = Instant::now();
-    let results: Vec<Result<Option<(usize, PathBuf, Vec<u8>)>, (String, String)>> = files
+    let results: Vec<FileApplyResult> = files
         .par_iter()
         .map(|(p, rel)| {
             let fail = |e: io::Error| (rel.clone(), e.to_string());

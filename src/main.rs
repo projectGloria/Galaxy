@@ -6,7 +6,7 @@ mod ui;
 
 use std::path::PathBuf;
 
-use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::SetTitle;
 
@@ -73,10 +73,22 @@ fn main() {
     let dir = root(first).unwrap_or_else(|e| fail(&e));
 
     let mut term = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste, SetTitle(format!("Galaxy · {}", ui::display_path(&dir))));
+    struct TermGuard;
+    impl Drop for TermGuard {
+        fn drop(&mut self) {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+            ratatui::restore();
+        }
+    }
+    let _guard = TermGuard;
+    let _ = execute!(
+        std::io::stdout(),
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        SetTitle(format!("Galaxy · {}", ui::display_path(&dir)))
+    );
     let r = ui::App::new(dir).run(&mut term);
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+    drop(_guard);
     if let Err(e) = r {
         fail(&e.to_string());
     }
