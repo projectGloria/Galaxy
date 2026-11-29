@@ -22,7 +22,7 @@ try {
 $app = "$root\target\app"
 if (Test-Path $app) { Remove-Item -Recurse -Force $app }
 New-Item -ItemType Directory -Force $app | Out-Null
-Copy-Item "$root\target\release\galaxy.exe" "$app\galaxy.exe"
+Copy-Item "$root\target\release\Galaxy.exe" "$app\Galaxy.exe"
 
 $out = "$root\dist"
 New-Item -ItemType Directory -Force $out | Out-Null
